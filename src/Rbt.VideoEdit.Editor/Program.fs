@@ -1,466 +1,397 @@
 module Rbt.VideoEdit.Editor.Program
 
-// The video editor shell: Chat (40%) | [Preview/Source tabs over Timeline] (60%).
-// AI isn't wired yet — the chat is seeded with example turns so the layout is checkable.
-
 open System
 open System.Diagnostics
-open System.Runtime.InteropServices
-open Renderer
-open Platform
-open Platform.X11Window
-open Platform.WaylandWindow
+open System.Globalization
+open System.IO
+open System.Threading.Tasks
+open Rbt.Renderer
 open Rbt.VideoEdit
-open Rbt.VideoEdit.TimelineView
+open Wisp.Layout
+open Wisp.Reactive
+open Wisp.Tk86Controls
+open Wisp.Tk86Editors
+open Wisp.Tk86FilePicker
+open Wisp.Tk86Forms
+open Wisp.Tk86Menus
 
-// ── theme: clean dark editor — neutral charcoal, crisp text, one restrained accent ──
-let private ink = Color.rgb 226uy 227uy 230uy      // primary text (off-white)
-let private dim = Color.rgb 132uy 136uy 142uy      // secondary text
-let private faint = Color.rgb 92uy 95uy 101uy       // tertiary (ticks, hints)
-let private accent = Color.rgb 122uy 158uy 196uy    // muted slate-blue (the one accent)
-let private bg0 = Color.rgb 20uy 21uy 23uy          // window gaps / deepest
-let private panelBg = Color.rgb 30uy 31uy 34uy      // chat + main panels
-let private barBg = Color.rgb 38uy 39uy 43uy        // header / tab / control bars
-let private well = Color.rgb 23uy 24uy 26uy         // sunken areas (input, source, track)
-let private screen = Color.rgb 14uy 14uy 16uy       // preview (near-black)
-let private hiE = Color.rgb 54uy 56uy 60uy          // subtle top edge (elevation light)
-let private loE = Color.rgb 13uy 13uy 15uy          // subtle bottom edge (elevation dark)
-let private hair = Color.rgb 48uy 50uy 54uy         // hairline separators
-let private playCol = Color.rgb 232uy 233uy 236uy    // playhead (crisp light)
+[<NoEquality; NoComparison>]
+type private Document =
+    { Path: string
+      Source: string
+      Config: RenderConfig
+      Clip: Clip
+      Timeline: TimelineView.TItem
+      Duration: float
+      Streams: ResizeArray<Video.StreamSource> }
+    interface IDisposable with
+        member d.Dispose() = for stream in d.Streams do (stream :> IDisposable).Dispose()
 
-/// Flat panel with subtle horizontal elevation: a 1px top edge + 1px bottom edge.
-let private bevel (raised: bool) (x: float) (y: float) (w: float) (h: float) (fill: Color) : Cmd list =
-    let top, bot = if raised then hiE, loE else loE, hiE
-    [ FillRect(rect x y w h, fill)
-      FillRect(rect x y w 1.0, top)
-      FillRect(rect x (y + h - 1.0) w 1.0, bot) ]
+let private loadDocument path source =
+    let path = Path.GetFullPath path
+    let directory = Path.GetDirectoryName path
+    let streams = ResizeArray<Video.StreamSource>()
+    let resolve (asset: string) =
+        match Uri.TryCreate(asset, UriKind.Absolute) with
+        | true, uri when not uri.IsFile -> asset
+        | _ ->
+            let local = Path.GetFullPath(asset, directory)
+            let resolved = if File.Exists local then local else Path.GetFullPath asset
+            if not (File.Exists resolved) then raise (FileNotFoundException("Media not found: " + asset, resolved))
+            resolved
+    let openVideo asset start length w h fps =
+        let stream = Video.stream asset start length w h fps
+        streams.Add stream
+        stream
+    try
+        let config, clip = Sexp.loadDocWithMedia resolve openVideo source
+        let length = float (duration clip)
+        if config.W <= 0 || config.H <= 0 || config.Fps <= 0 then
+            invalidArg "source" "Frame width, height and rate must be positive."
+        if not (Double.IsFinite length) || length < 0. then invalidArg "source" "Invalid timeline duration."
+        { Path = path; Source = source; Config = config; Clip = clip; Duration = length
+          Timeline = TimelineView.build clip; Streams = streams }
+    with _ ->
+        for stream in streams do (stream :> IDisposable).Dispose()
+        reraise ()
 
-// muted, cohesive timeline tones on dark (visible but quiet, distinguished by faint hue)
-let private kindColor (k: TKind) : Color =
-    match k with
-    | KFootage -> Color.rgb 62uy 70uy 82uy       // cool slate
-    | KGraphic -> Color.rgb 80uy 72uy 64uy       // warm taupe
-    | KAudio -> Color.rgb 58uy 78uy 74uy         // teal (echoes accent family)
-    | KBg -> Color.rgb 56uy 58uy 64uy
-    | KSection -> Color.rgb 72uy 66uy 78uy
-    | KSeq | KLayer -> Color.rgba 120uy 124uy 132uy 150uy
-    | _ -> Color.rgb 60uy 62uy 68uy
+let private formatTime fps frame =
+    let seconds = frame / fps
+    sprintf "%02d:%02d:%02d:%02d" (seconds / 3600) (seconds / 60 % 60) (seconds % 60) (frame % fps)
 
-type Msg = { Role: string; Body: string; Diff: string option }
-/// A clickable item in the Render dialog (shared by draw + hit-test). Group ∈ res|fps|qual|btn.
-type DlgItem = { X: float; Y: float; W: float; H: float; Label: string; Sel: bool; Group: string; Idx: int }
+let private gray n = Color.rgb n n n
+let private ink, hint, surface = gray 25uy, gray 75uy, gray 217uy
+let private enabled () = false
+let private action title disabled invoke = button (fun () -> title) disabled invoke
+let private caption s = text 12. ink s
+let private valueText f = textf 12. ink false f
+let private heading s = textBold 14. ink s
+let private named name enabled invoke = Command ({ label name with Enabled = enabled; Underline = Some 0 }, invoke)
+let private shortcut name chord (key: char) shift enabled invoke =
+    let key = { Text = chord; KeySym = uint32 key; Shift = shift; Ctrl = true; Alt = false }
+    Command ({ label name with Enabled = enabled; Underline = Some 0; Shortcut = Some key }, invoke)
+
+let private textWidget columns rows contents readOnly =
+    let widget = textEditor columns rows contents readOnly
+    let e = widget.Control.Element
+    // Platform scroll deltas are positive down, while Tk's text bindings expect wheel-up deltas.
+    e.OnScroll <- e.OnScroll |> Option.map (fun handle -> fun dy -> handle (-dy))
+    widget
 
 [<EntryPoint>]
-let main argv =
-    Fx.install (); Templates.install (); Theme.useBoldFont Theme.defaultBoldFontPath
-    let docPath = argv |> Array.tryFind (fun (a: string) -> a.EndsWith ".sexp") |> Option.defaultValue "docs/features.sexp"
-    let cfg, clip = Sexp.loadDoc (IO.File.ReadAllText docPath)
-    let sourceLines = (IO.File.ReadAllText docPath).Replace("\t", "  ").Split('\n')
-    // Render-dialog option presets ("Source" = the document's own config).
-    let resPresets = [| "Source", (cfg.W, cfg.H); "1080p", (1920, 1080); "720p", (1280, 720); "480p", (854, 480) |]
-    let fpsPresets = [| "Source", cfg.Fps; "24", 24; "30", 30; "60", 60 |]
-    let qualPresets = [| "High", (18, "slow"); "Medium", (20, "medium"); "Fast", (23, "veryfast") |]
-    let pw, ph = cfg.W, cfg.H
-    let frameGeom = { W = float pw; H = float ph }
-    let total = duration clip
-    let clampT (t: float<s>) = max 0.0<s> (min (total - 0.0005<s>) t)
-    let tlRoot = TimelineView.build clip
-    let mutable collapsed = TimelineView.initialCollapsed 1 tlRoot
-
-    let renderFrame, backendName =
-        let tryGl () =
-            let pb = GlBackend.createPersistent pw ph
-            let r (t: float<s>) = pb.Backend.Init pw ph; pb.Backend.Submit(Clear cfg.Background :: eval frameGeom clip t); pb.Backend.Finish() |> ignore; pb.Readback()
-            r 0.0<s> |> ignore; r
-        try tryGl (), "GLES"
-        with _ -> let bk = Raster.create () in (fun (t: float<s>) -> Renderer.Scene.render bk pw ph (Clear cfg.Background :: eval frameGeom clip t)), "sw"
-
-    // ── state ──
-    let mutable winW, winH = 1500.0, 940.0
-    let mutable tab = 0                  // 0 = preview, 1 = source
-    let mutable playing = false
-    let mutable playhead = 0.0<s>
-    let mutable zoom = 0.0
-    let mutable pan = 0.0
-    let mutable panning = false
-    let mutable shift = false
-    let mutable srcScroll = 0.0
-    let mutable chatScroll = 0.0
-    let mutable input = ""
-    let mutable chatFocused = false      // keyboard → chat box when focused, else → transport
-    let mutable mx, my = 0.0, 0.0
-    // ── render dialog ──
-    let mutable showDialog = false
-    let mutable dRes = 0
-    let mutable dFps = 0
-    let mutable dQual = 0
-    let mutable rendering = false
-    let mutable renderMsg = ""
+let main (argv: string[]) =
+    Theme.useBoldFont Theme.defaultBoldFontPath
+    let shot = Array.tryFindIndex ((=) "--shot") argv
+    let docPath =
+        argv |> Array.tryFind (fun s -> s.EndsWith(".sexp", StringComparison.OrdinalIgnoreCase))
+        |> Option.defaultValue "docs/features.sexp"
+    let first = loadDocument docPath (File.ReadAllText docPath)
+    let document = refSignal first
+    let source, saved = signal first.Source, signal first.Source
+    let notes, note = signal "", signal ""
+    let head, playing = signal 0., signal false
+    let total = memo (fun () -> document.Value.Duration)
+    let timelineRoot = memo (fun () -> document.Value.Timeline)
+    let draft () = source.Value <> document.Value.Source
+    let unsaved () = source.Value <> saved.Value || document.Value.Source <> saved.Value
+    let status = signal "Ready"
+    let rendering = signal false
+    let renderStatus = signal ""
+    let resChoice, fpsChoice, qualityChoice = signal 0, signal 0, signal 0
     let sw = Stopwatch.StartNew()
-    let mutable lastTick = 0.0
-    let messages = ResizeArray<Msg>([
-        { Role = "you"; Body = "make the opening punchier"; Diff = None }
-        { Role = "assistant"; Body = "Tightened the intro crossfade and added a flash on the title card."; Diff = Some "~ sequence: crossfade 0.7s → 0.4s    + feature·THE DEEP fx:flash" }
-        { Role = "you"; Body = "the grid section should pop more"; Diff = None }
-        { Role = "assistant"; Body = "Bumped its saturation and switched the accent to cyan."; Diff = Some "~ feature·THE GRID.accent #FFD200 → #00EAFF    ~ fx:saturate 1.12 → 1.4" } ])
+    let mutable tickPending = false
+    let mutable lastTick = 0.
+    let mutable timelineGesture = fun () -> false
+    let lastFrame (d: Document) = max 0 (int (ceil (d.Duration * float d.Config.Fps)) - 1)
+    let frameAt (d: Document) t = Math.Clamp(int (floor (t * float d.Config.Fps + 1e-8)), 0, lastFrame d)
+    let seek t =
+        let d = document.Peek()
+        head.Value <- Math.Clamp(t, 0., float (lastFrame d) / float d.Config.Fps)
+        lastTick <- sw.Elapsed.TotalSeconds
+    let step delta () =
+        playing.Value <- false
+        let d = document.Peek()
+        seek (float (frameAt d (head.Peek()) + delta) / float d.Config.Fps)
+    let goStart () = playing.Value <- false; seek 0.
+    let rec requestTick () =
+        if playing.Peek() && not tickPending then
+            tickPending <- true
+            Wisp.Host.setTimeout.Value (max 1 (1000 / (document.Peek().Config.Fps))) (fun () ->
+                tickPending <- false
+                if playing.Peek() then
+                    let now = sw.Elapsed.TotalSeconds
+                    let elapsed = now - lastTick
+                    lastTick <- now
+                    if not (timelineGesture ()) then
+                        head.Value <- (head.Peek() + elapsed) % (total.Peek())
+                    requestTick ())
+    let togglePlay () =
+        if total.Peek() > 0. then
+            playing.Update not
+            lastTick <- sw.Elapsed.TotalSeconds
+            requestTick ()
 
-    // ── geometry ──
-    let menuH = 26.0
-    let chatW () = winW * 0.40
-    let tabBarH = 34.0
-    let tlH = 300.0
-    let inputH = 64.0
-    let tlGutter = 168.0
-    let rightX () = chatW ()
-    let tlTop () = winH - tlH
-    let trackX () = rightX () + tlGutter
-    let trackW () = winW - trackX () - 10.0
-    let fitZoom () = if total > 0.0<s> then trackW () / float total * 0.98 else 100.0
-    let xOfT (t: float<s>) = trackX () + (float t - pan) * zoom
-    let tOfX (x: float) = pan + (x - trackX ()) / zoom
-    let fmt (t: float<s>) = let s = int (float t) in sprintf "%d:%02d" (s / 60) (s % 60)
+    let backend = Raster.create ()
+    let mutable cached = None
+    // Keep exactly one raster job in flight. Scrubbing and playback can update the
+    // playhead without waiting for FFmpeg, and the next paint samples the newest time.
+    let mutable pending: (Document * Task) option = None
+    let rasterize (d: Document) frame =
+        try Ok (renderFrameTo d.Config { W = float d.Config.W; H = float d.Config.H } d.Clip backend frame)
+        with ex -> Error ex.Message
+    let previewFrame d frame =
+        match cached with
+        | Some (at, result) when at = frame -> Some result
+        | _ when shot.IsSome -> Some (rasterize d frame)
+        | _ ->
+            if pending.IsNone then
+                let job = Task.Run(fun () ->
+                    let result = rasterize d frame
+                    Wisp.Host.uiPost.Value (fun () ->
+                        pending <- None
+                        if obj.ReferenceEquals(d, document.Peek()) then cached <- Some (frame, result)
+                        else (d :> IDisposable).Dispose()
+                        Scheduler.requestFrame ()))
+                pending <- Some (d, job)
+            cached |> Option.map snd
+    let replaceDocument next resetHead =
+        let previous = document.Peek()
+        cached <- None
+        batch (fun () ->
+            playing.Value <- false
+            document.Value <- next
+            source.Value <- next.Source
+            seek (if resetHead then 0. else head.Peek()))
+        if not (pending |> Option.exists (fun (d, _) -> obj.ReferenceEquals(d, previous))) then
+            (previous :> IDisposable).Dispose()
+    let apply () =
+        if not (draft ()) then true else
+        try
+            let next = loadDocument (document.Peek().Path) (source.Peek())
+            replaceDocument next false
+            status.Value <- "Changes applied to preview and timeline."
+            true
+        with ex ->
+            status.Value <- "Cannot apply source: " + ex.Message
+            false
+    let revert () =
+        source.Value <- document.Peek().Source
+        status.Value <- "Reverted to the applied source."
+    let save () =
+        if apply () then
+            let d = document.Peek()
+            try
+                File.WriteAllText(d.Path, d.Source)
+                saved.Value <- d.Source
+                status.Value <- "Saved " + Path.GetFileName d.Path
+            with
+            | :? IOException as ex -> status.Value <- "Cannot save: " + ex.Message
+            | :? UnauthorizedAccessException as ex -> status.Value <- "Cannot save: " + ex.Message
+    let sendNote (s: string) =
+        let s = s.Trim()
+        if s <> "" then
+            notes.Value <- if notes.Peek() = "" then s else notes.Peek() + "\n\n" + s
+            note.Value <- ""
+            status.Value <- "Editor note added to this session."
 
-    // neutral grotesque for UI (NeXT used Helvetica), mono for code/source/numbers
-    let fUi () = Theme.load "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
-    let fUiB () = Theme.load "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
-    let fMono () = Theme.load "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
-    let txt size col x baseY (s: string) = DrawGlyphs(vec2 x baseY, Text.layout (fUiB ()) size s, Solid col)
-    let txtm size col x baseY (s: string) = DrawGlyphs(vec2 x baseY, Text.layout (fUi ()) size s, Solid col)
-    let txtmono size col x baseY (s: string) = DrawGlyphs(vec2 x baseY, Text.layout (fMono ()) size s, Solid col)
-    /// tracked uppercase label (returns a Cmd list)
-    let txtc size col spacing x baseY (s: string) : Cmd list =
-        let fnt = fUi ()
-        [ let mutable cx = x
-          for ch in s.ToUpper() do
-            let g = string ch
-            yield DrawGlyphs(vec2 cx baseY, Text.layout fnt size g, Solid col)
-            cx <- cx + Text.measureWidth fnt size g + spacing ]
-    let wrap size maxW (s: string) =
-        let words = s.Split(' ')
-        let lines = ResizeArray<string>()
-        let mutable cur = ""
-        for w in words do
-            let t = if cur = "" then w else cur + " " + w
-            if Text.measureWidth (fUi ()) size t > maxW && cur <> "" then lines.Add cur; cur <- w else cur <- t
-        if cur <> "" then lines.Add cur
-        List.ofSeq lines
-
-    // ── timeline panel (right pane bottom) ──
-    let timelineCmds () =
-        if zoom <= 0.0 then zoom <- fitZoom ()
-        let tx, top = trackX (), tlTop ()
-        let rx = rightX ()
-        let clipRect = rectPath (rect rx top (winW - rx) tlH)
-        let rulerH = 24.0
-        let interval = [ 0.5; 1.0; 2.0; 5.0; 10.0; 15.0; 30.0; 60.0 ] |> List.tryFind (fun s -> s * zoom >= 80.0) |> Option.defaultValue 120.0
-        let ruler =
-            let t0 = floor (pan / interval) * interval
-            [ for k in 0 .. 120 do
-                let t = t0 + float k * interval
-                let x = xOfT (t * 1.0<s>)
-                if x >= tx && x <= winW && t >= 0.0 then
-                    yield txtmono 10.0 faint (x + 5.0) (top + 16.0) (fmt (t * 1.0<s>)) ]
-        let rows = TimelineView.flatten collapsed tlRoot
-        let rowH = 24.0
-        let rowCmds =
-            [ for i, row in List.indexed rows do
-                let y = top + rulerH + float i * rowH
-                if y + rowH <= winH then
-                    let it = row.Item
-                    let indent = rx + 10.0 + float row.Depth * 13.0
-                    if row.HasChildren then
-                        let cy = y + rowH / 2.0
-                        if Set.contains row.Path collapsed then yield FillTri(vec2 indent (cy - 4.0), vec2 indent (cy + 4.0), vec2 (indent + 6.0) cy, dim)
-                        else yield FillTri(vec2 (indent - 1.0) (cy - 2.0), vec2 (indent + 7.0) (cy - 2.0), vec2 (indent + 3.0) (cy + 4.0), dim)
-                    let labCol = match it.Kind with KSeq | KLayer -> dim | _ -> ink
-                    yield txtm 12.0 labCol (indent + 14.0) (y + rowH - 7.0) it.Label
-                    let bx = xOfT it.Start
-                    let bw = max 2.0 (float it.Dur * zoom)
-                    let bars =
-                        match it.Kind with
-                        | KSeq | KLayer -> [ StrokeRoundedRect(rect bx (y + 4.0) bw (rowH - 8.0), 3.0<px>, { Width = 1.0<px>; Cap = Butt; Join = Miter; Paint = Solid(kindColor it.Kind); DashArray = []; DashOffset = 0.0<px>; MiterLimit = 4.0 }) ]
-                        | _ -> [ FillRoundedRect(rect bx (y + 3.0) bw (rowH - 6.0), 3.0<px>, kindColor it.Kind)
-                                 FillRect(rect (bx + 1.0) (y + 3.0) (max 0.0 (bw - 2.0)) 1.0, Color.rgba 255uy 255uy 255uy 20uy) ]
-                               @ (if bw > 44.0 then [ txtm 11.0 (Color.rgb 206uy 210uy 216uy) (bx + 8.0) (y + rowH - 7.0) it.Label ] else [])
-                    yield Cmd.Clip(clipRect, NonZero, bars) ]
-        let phx = xOfT (clampT playhead)
-        let ph' = if phx >= tx && phx <= winW then [ Cmd.Clip(clipRect, NonZero, [ FillRect(rect (phx - 1.0) top 2.0 tlH, playCol) ]) ] else []
-        // transport: a raised beveled play/pause button + current/total time
-        let bbx, bby, bbw, bbh = rx + 10.0, top + 4.0, 24.0, 18.0
-        let gx, gy = bbx + 8.0, bby + 4.0
-        let playGlyph =
-            if playing then [ FillRect(rect gx gy 3.0 10.0, ink); FillRect(rect (gx + 5.0) gy 3.0 10.0, ink) ]
-            else [ FillTri(vec2 gx gy, vec2 gx (gy + 10.0), vec2 (gx + 9.0) (gy + 5.0), ink) ]
-        let transport = (bevel true bbx bby bbw bbh barBg) @ playGlyph @ [ txtmono 11.0 ink (bbx + bbw + 10.0) (top + 15.0) (sprintf "%s / %s" (fmt (clampT playhead)) (fmt total)) ]
-        [ FillRect(rect rx top (winW - rx) tlH, panelBg)
-          FillRect(rect rx top (winW - rx) 1.0, hair) ]
-        @ bevel false tx (top + 1.0) (winW - tx - 1.0) (tlH - 1.0) well
-        @ [ FillRect(rect (tx + 1.0) (top + 1.0) (winW - tx - 2.0) rulerH, panelBg)
-            FillRect(rect (tx + 1.0) (top + rulerH) (winW - tx - 2.0) 1.0, loE)
-            FillRect(rect tx top 1.0 tlH, loE) ]
-        @ [ AntiAlias(4, transport @ ruler @ rowCmds @ ph') ]
-
-    // ── chat panel (left) ──
-    let chatCmds () =
-        let cw = chatW ()
-        let headerH = 34.0
-        let inputY = winH - inputH
-        let pad = 16.0
-        let msgCmds =
-            let mutable y = menuH + headerH + 14.0 - chatScroll
-            [ for m in messages do
-                let isYou = m.Role = "you"
-                yield txtm 11.0 (if isYou then accent else dim) pad (y + 9.0) (if isYou then "You" else "Assistant")
-                y <- y + 17.0
-                for ln in wrap 13.0 (cw - pad * 2.0) m.Body do
-                    yield txtm 13.0 ink pad (y + 11.0) ln
-                    y <- y + 18.0
-                match m.Diff with
-                | Some d ->
-                    let dl = wrap 11.0 (cw - pad * 2.0 - 20.0) d
-                    let dhh = float (List.length dl) * 16.0 + 14.0
-                    y <- y + 6.0
-                    yield FillRect(rect pad y (cw - pad * 2.0) dhh, well)
-                    yield FillRect(rect pad y 2.0 dhh, accent)
-                    let mutable yy = y + 7.0
-                    for ln in dl do
-                        yield txtmono 11.0 (Color.rgb 150uy 162uy 174uy) (pad + 12.0) (yy + 11.0) ln
-                        yy <- yy + 16.0
-                    y <- y + dhh
-                | None -> ()
-                y <- y + 16.0 ]
-        let inputText = if input = "" then "Tell the editor what to change…" else input + "▏"
-        let inputCol = if input = "" then faint else ink
-        [ FillRect(rect 0.0 menuH cw (winH - menuH), panelBg)
-          FillRect(rect 0.0 menuH cw headerH, barBg); FillRect(rect 0.0 (menuH + headerH - 1.0) cw 1.0, loE)
-          FillRect(rect (cw - 1.0) menuH 1.0 (winH - menuH), loE) ]
-        @ [ AntiAlias(4, [ txtm 11.5 dim pad (menuH + 21.0) "Chat" ] @ [ Cmd.Clip(rectPath (rect 0.0 (menuH + headerH) cw (inputY - menuH - headerH)), NonZero, msgCmds) ]) ]
-        @ [ FillRect(rect 0.0 inputY cw inputH, panelBg); FillRect(rect 0.0 inputY cw 1.0, hair) ]
-        @ bevel false pad (inputY + 12.0) (cw - pad * 2.0) (inputH - 24.0) well
-        @ [ AntiAlias(4, [ txtm 13.0 inputCol (pad + 12.0) (inputY + inputH / 2.0 + 4.0) inputText ]) ]
-
-    // ── menu bar (one item: Render) ──
-    let menuItemX0, menuItemX1 = 8.0, 72.0
-    let menuBar (w: float) : Cmd list =
-        [ FillRect(rect 0.0 0.0 w menuH, barBg); FillRect(rect 0.0 (menuH - 1.0) w 1.0, loE) ]
-        @ (if showDialog then [ FillRect(rect menuItemX0 0.0 (menuItemX1 - menuItemX0) menuH, panelBg)
-                                FillRect(rect menuItemX0 0.0 (menuItemX1 - menuItemX0) 2.0, accent) ] else [])
-        @ [ txtm 12.5 ink (menuItemX0 + 10.0) (menuH / 2.0 + 4.5) "Render" ]
-
-    // ── render dialog: option chips + buttons, laid out once and shared by draw + hit-test ──
-    let dialogItems (w: float) (h: float) : DlgItem list =
-        let dw, dh = 470.0, 312.0
-        let dx, dy = floor ((w - dw) / 2.0), floor ((h - dh) / 2.0)
-        let chipW, gap, chipX0 = 80.0, 8.0, 112.0
-        let mk grp idx label x y ww = { X = x; Y = y; W = ww; H = 28.0; Label = label; Sel = false; Group = grp; Idx = idx }
-        let row grp (opts: string[]) (sel: int) (cy: float) =
-            [ for j in 0 .. opts.Length - 1 ->
-                { mk grp j opts.[j] (dx + chipX0 + float j * (chipW + gap)) (cy - 14.0) chipW with Sel = (sel = j) } ]
-        (row "res" (resPresets |> Array.map fst) dRes (dy + 74.0))
-        @ (row "fps" (fpsPresets |> Array.map fst) dFps (dy + 116.0))
-        @ (row "qual" (qualPresets |> Array.map fst) dQual (dy + 158.0))
-        @ [ { mk "btn" 0 "Cancel" (dx + dw - 204.0) (dy + dh - 44.0) 90.0 with H = 30.0 }
-            { mk "btn" 1 "Render" (dx + dw - 104.0) (dy + dh - 44.0) 90.0 with H = 30.0 } ]
-
-    let dialogCmds (w: float) (h: float) : Cmd list =
-        if not showDialog then [] else
-        let dw, dh = 470.0, 312.0
-        let dx, dy = floor ((w - dw) / 2.0), floor ((h - dh) / 2.0)
-        let outp = "out/" + IO.Path.GetFileNameWithoutExtension docPath + ".mp4"
-        let chip (it: DlgItem) =
-            if it.Group = "btn" then
-                let prim = it.Label = "Render"
-                bevel true it.X it.Y it.W it.H (if prim then accent else barBg)
-                @ [ txtm 12.5 (if prim then Color.rgb 18uy 18uy 22uy else ink)
-                        (it.X + (it.W - Text.measureWidth (fUi ()) 12.5 it.Label) / 2.0) (it.Y + 20.0) it.Label ]
-            else
-                (if it.Sel then bevel false it.X it.Y it.W it.H accent else bevel true it.X it.Y it.W it.H well)
-                @ [ txtm 12.0 (if it.Sel then Color.rgb 18uy 18uy 22uy else ink) (it.X + 10.0) (it.Y + 18.0) it.Label ]
-        [ FillRect(rect 0.0 0.0 w h, Color.rgba 0uy 0uy 0uy 150uy) ]
-        @ bevel true dx dy dw dh panelBg
-        @ [ AntiAlias(4,
-              [ txt 15.5 ink (dx + 24.0) (dy + 33.0) "Render"
-                FillRect(rect dx (dy + 46.0) dw 1.0, loE)
-                txtm 12.0 dim (dx + 24.0) (dy + 77.0) "Resolution"
-                txtm 12.0 dim (dx + 24.0) (dy + 119.0) "Frame rate"
-                txtm 12.0 dim (dx + 24.0) (dy + 161.0) "Quality"
-                txtm 12.0 dim (dx + 24.0) (dy + 200.0) "Output"
-                txtmono 11.0 ink (dx + 112.0) (dy + 200.0) outp
-                txtm 11.0 (if rendering then accent else dim) (dx + 24.0) (dy + 224.0) renderMsg ]
-              @ (dialogItems w h |> List.collect chip)) ]
-
-    // ── right pane: tabs + content + timeline ──
-    let buildWindow (w: float) (h: float) (fb: Framebuffer option) =
-        winW <- w; winH <- h
-        let rx = rightX ()
-        let contentTop = menuH + tabBarH
-        let tabW = 110.0
-        let tabBtn i label =
-            let bx = rx + float i * tabW
-            let active = (tab = i)
-            [ FillRect(rect bx menuH tabW tabBarH, (if active then panelBg else barBg)) ]
-            @ (if active then [ FillRect(rect bx menuH tabW 2.0, accent) ] else [ FillRect(rect bx (menuH + tabBarH - 1.0) tabW 1.0, loE) ])
-            @ [ txtm 12.5 (if active then ink else dim) (bx + 16.0) (menuH + 22.0) label ]
-        let tabs =
-            [ FillRect(rect rx menuH (w - rx) tabBarH, barBg); FillRect(rect rx (menuH + tabBarH - 1.0) (w - rx) 1.0, loE) ]
-            @ [ AntiAlias(4, tabBtn 0 "Preview" @ tabBtn 1 "Source"
-                             @ [ txtmono 11.0 faint (w - 234.0) (menuH + 22.0) (sprintf "%s   %s   %s" (fmt (clampT playhead)) backendName (IO.Path.GetFileName docPath)) ]) ]
-        // tab 0 = the projections (preview + timeline); tab 1 = the source (the truth), full height
-        let content =
-            if tab = 0 then
-                let pH = (tlTop ()) - contentTop
-                let frame =
-                    match fb with
-                    | Some f ->
-                        let scale = min ((w - rx) / float pw) (pH / float ph)
-                        let dw, dh = float pw * scale, float ph * scale
-                        let dx, dy = rx + ((w - rx) - dw) / 2.0, contentTop + (pH - dh) / 2.0
-                        (bevel false rx contentTop (w - rx) pH screen) @ [ DrawImage(f, rect 0.0 0.0 (float pw) (float ph), rect dx dy dw dh, true) ]
-                    | None -> bevel false rx contentTop (w - rx) pH screen
-                frame @ timelineCmds ()
-            else
-                let sH = h - contentTop
-                let lineH = 16.0
-                let lines =
-                    [ let mutable y = contentTop + 22.0 - srcScroll
-                      for ln in sourceLines do
-                          if y > contentTop - lineH && y < h then yield txtmono 12.0 (Color.rgb 198uy 202uy 208uy) (rx + 18.0) y (ln.TrimEnd())
-                          y <- y + lineH ]
-                (bevel false rx contentTop (w - rx) sH well)
-                @ [ Cmd.Clip(rectPath (rect rx contentTop (w - rx) sH), NonZero, [ AntiAlias(4, lines) ]) ]
-        [ FillRect(rect 0.0 0.0 w h, panelBg) ] @ chatCmds () @ tabs @ content @ menuBar w @ dialogCmds w h
-
-    let win : IWindow =
-        let title = "VideoEdit — Editor"
-        if not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable "WAYLAND_DISPLAY")) then WaylandWindow(title, 1500, 940) :> IWindow
-        else X11Window(title, 1500, 940) :> IWindow
-
-    // ── headless shot ──
-    match Array.tryFindIndex ((=) "--shot") argv with
-    | Some si ->
-        let outPng = argv.[si + 1]
-        let t = (if argv.Length > si + 2 then (match Double.TryParse argv.[si + 2] with | true, v -> v | _ -> 6.0) else 6.0) * 1.0<s>
-        playhead <- clampT t
-        if Array.contains "--dialog" argv then showDialog <- true
-        let ww, wh = 1500, 940
-        let fb = renderFrame (clampT t)
-        let winFb = Renderer.Scene.render (Raster.create ()) ww wh (buildWindow (float ww) (float wh) (Some fb))
-        let raw = outPng + ".bgra"
-        IO.File.WriteAllBytes(raw, MemoryMarshal.AsBytes(winFb.Px.Span).ToArray())
-        let psi = ProcessStartInfo("ffmpeg")
-        [ "-y"; "-loglevel"; "error"; "-f"; "rawvideo"; "-pixel_format"; "bgra"; "-video_size"; sprintf "%dx%d" ww wh; "-i"; raw; "-frames:v"; "1"; outPng ] |> List.iter psi.ArgumentList.Add
-        (Process.Start psi).WaitForExit(); IO.File.Delete raw
-        eprintfn "[editor] wrote %s" outPng
-        0
-    | None ->
-
-    let onRender (w: int) (h: int) : Cmd list =
-        let fb = if tab = 0 then Some(renderFrame (clampT playhead)) else None
-        buildWindow (float w) (float h) fb
-
-    let send () =
-        if input.Trim() <> "" then
-            messages.Add { Role = "you"; Body = input.Trim(); Diff = None }
-            messages.Add { Role = "assistant"; Body = "(AI isn't connected yet — this is the editor shell. Wiring chatkit's agent next.)"; Diff = None }
-            input <- ""; win.RequestRedraw()
-
-    /// Render the loaded document to MP4 with the dialog's chosen options (off the UI thread).
-    let doRender () =
-        if not rendering then
-            let _, (rw, rh) = resPresets.[dRes]
-            let _, fps = fpsPresets.[dFps]
-            let _, (crf, preset) = qualPresets.[dQual]
-            let outp = "out/" + IO.Path.GetFileNameWithoutExtension docPath + ".mp4"
-            let rc : RenderConfig = { W = rw; H = rh; Fps = fps; Background = cfg.Background; Output = outp; Crf = crf; Preset = preset }
-            rendering <- true
-            renderMsg <- sprintf "Rendering  %d×%d  %dfps …" rw rh fps
-            win.RequestRedraw()
-            IO.Directory.CreateDirectory "out" |> ignore
-            System.Threading.Tasks.Task.Run(fun () ->
-                (try renderToMp4 rc clip; renderMsg <- "✓  wrote " + outp
-                 with e -> renderMsg <- "✗  " + e.Message)
-                rendering <- false
-                win.RequestRedraw())
-            |> ignore
-
-    let onInput (ev: InputEvent) =
-        match ev with
-        | MouseMove(x, y) -> (if panning then pan <- max 0.0 (pan - (x - mx) / zoom); win.RequestRedraw()); mx <- x; my <- y
-        | MouseButton(0, true, x, y) when showDialog ->
-            mx <- x; my <- y
-            match dialogItems winW winH |> List.tryFind (fun it -> x >= it.X && x <= it.X + it.W && y >= it.Y && y <= it.Y + it.H) with
-            | Some it ->
-                (match it.Group with
-                 | "res" -> dRes <- it.Idx
-                 | "fps" -> dFps <- it.Idx
-                 | "qual" -> dQual <- it.Idx
-                 | _ -> if it.Label = "Render" then doRender () else (showDialog <- false))
-                win.RequestRedraw()
-            | None -> ()                                         // click outside controls: stay open (modal)
-        | MouseButton(0, true, x, y) when y < menuH ->
-            mx <- x; my <- y
-            if x >= menuItemX0 && x <= menuItemX1 then showDialog <- true; win.RequestRedraw()
-        | MouseButton(0, true, x, y) ->
-            mx <- x; my <- y
-            let rx = rightX ()
-            chatFocused <- (x < rx)                              // click chat → type; click right pane → space plays
-            if y >= menuH && y < menuH + tabBarH && x >= rx then
-                tab <- (if x < rx + 110.0 then 0 elif x < rx + 220.0 then 1 else tab); win.RequestRedraw()
-            elif tab = 0 && y >= tlTop () && x >= rx then
-                if y < tlTop () + 24.0 && x < rx + 32.0 then     // play/pause button
-                    playing <- not playing; lastTick <- sw.Elapsed.TotalSeconds; win.RequestRedraw()
+    let view showExport =
+        let mutable openDocument = ignore
+        let mutable export = ignore
+        let canExport () = not (draft ()) && total.Value > 0.
+        let menus =
+            [ menu { label "File" with Underline = Some 0 }
+                [ shortcut "Open project…" "Ctrl+O" 'o' false (fun () -> true) (fun () -> openDocument ())
+                  shortcut "Save project" "Ctrl+S" 's' false unsaved save ]
+              menu { label "Edit" with Underline = Some 0 }
+                [ named "Apply source changes" draft (fun () -> apply () |> ignore)
+                  named "Revert draft" draft revert ]
+              menu { label "Render" with Underline = Some 0 }
+                [ shortcut "Export MP4…" "Ctrl+R" 'r' false canExport (fun () -> export ()) ] ]
+        shell menus (fun host ->
+            let chooseProject () =
+                let current = document.Peek()
+                let options =
+                    { InitialDirectory = Path.GetDirectoryName current.Path; InitialName = ""
+                      Filters = [| { Label = "VideoEdit projects (*.sexp)"; Patterns = [| "*.sexp" |] } |] }
+                openFile host options (function
+                    | None -> ()
+                    | Some path ->
+                        try
+                            let next = loadDocument path (File.ReadAllText path)
+                            batch (fun () ->
+                                replaceDocument next true
+                                saved.Value <- next.Source
+                                notes.Value <- ""
+                                note.Value <- ""
+                                status.Value <- "Opened " + Path.GetFileName next.Path)
+                        with ex -> status.Value <- "Cannot open project: " + ex.Message)
+            openDocument <- fun () ->
+                if not (unsaved ()) then chooseProject ()
                 else
-                    let i = int ((y - tlTop () - 24.0) / 24.0)
-                    let rows = TimelineView.flatten collapsed tlRoot
-                    if x < trackX () then
-                        (if i >= 0 && i < rows.Length && rows.[i].HasChildren then
-                            let p = rows.[i].Path in collapsed <- (if Set.contains p collapsed then Set.remove p collapsed else Set.add p collapsed); win.RequestRedraw())
-                    else panning <- true; playhead <- clampT (tOfX x * 1.0<s>); win.RequestRedraw()
-        | MouseButton(0, false, _, _) -> panning <- false
-        | MouseScroll(_, dy) ->
-            if tab = 0 && mx >= rightX () && my >= tlTop () then
-                if zoom <= 0.0 then zoom <- fitZoom ()
-                let ax = if mx >= trackX () then mx else trackX ()
-                let tAt = tOfX ax
-                zoom <- max 2.0 (min 6000.0 (zoom * (1.08 ** (if dy > 0.0 then abs dy else -abs dy))))
-                pan <- max 0.0 (tAt - (ax - trackX ()) / zoom); win.RequestRedraw()
-            elif mx >= rightX () && tab = 1 then srcScroll <- max 0.0 (srcScroll - dy * 40.0); win.RequestRedraw()
-            else chatScroll <- max 0.0 (chatScroll - dy * 40.0); win.RequestRedraw()
-        | KeyDown(kc, _) when showDialog ->
-            if kc = 9 then showDialog <- false; win.RequestRedraw()          // Escape closes the dialog
-            elif kc = 36 then doRender ()                                    // Enter renders
-        | KeyDown(kc, _) ->
-            if kc = 50 || kc = 62 then shift <- true
-            elif chatFocused then
-                match Chatkit.KeyMap.translate kc shift with
-                | Some "Enter" -> send ()
-                | Some "Backspace" -> (if input.Length > 0 then input <- input.Substring(0, input.Length - 1)); win.RequestRedraw()
-                | Some s when s.Length = 1 -> input <- input + s; win.RequestRedraw()
-                | _ -> ()
-            else
-                match kc with
-                | 65 -> playing <- not playing; lastTick <- sw.Elapsed.TotalSeconds; win.RequestRedraw()     // space
-                | 113 -> playhead <- clampT (playhead - 1.0<s> / float cfg.Fps); win.RequestRedraw()         // ←
-                | 114 -> playhead <- clampT (playhead + 1.0<s> / float cfg.Fps); win.RequestRedraw()         // →
-                | 110 -> playhead <- 0.0<s>; win.RequestRedraw()                                             // Home
-                | _ -> ()
-        | KeyUp(kc, _) -> if kc = 50 || kc = 62 then shift <- false
-        | Resize(w, h) -> winW <- float w; winH <- float h; win.RequestRedraw()
-        | Close -> win.Close()
-        | _ -> ()
+                    host.ShowDialog(fun () ->
+                        let discard () = host.Dismiss (); chooseProject ()
+                        let proceed = action "Discard and Open…" enabled discard
+                        let cancel = action "Cancel" enabled host.Dismiss
+                        { Content = dialogCard "Open another project" (caption "This project has unsaved changes.") [proceed.Element; cancel.Element]
+                          FocusOrder = [cancel; proceed]; OnAccept = Some host.Dismiss; OnDismiss = ignore })
 
-    let rec tick () =
-        let now = sw.Elapsed.TotalSeconds
-        let dt = now - lastTick
-        lastTick <- now
-        if playing && not panning then
-            playhead <- playhead + dt * 1.0<s>
-            if playhead >= total then playhead <- 0.0<s>
-            win.RequestRedraw()
-        win.SetTimeout(1000 / cfg.Fps, tick) |> ignore
+            export <- fun () ->
+                host.ShowDialog(fun () ->
+                    let d = document.Peek()
+                    let config = d.Config
+                    let output = Path.Combine("out", Path.GetFileNameWithoutExtension d.Path + ".mp4")
+                    let resolutions = [| "Source", (config.W, config.H); "1080p", (1920, 1080); "720p", (1280, 720); "480p", (854, 480) |]
+                    let fps = [| "Source", config.Fps; "24", 24; "30", 30; "60", 60 |]
+                    let quality = [| "High", (18, "slow"); "Medium", (20, "medium"); "Fast", (23, "veryfast") |]
+                    let busy () = rendering.Value
+                    let start () =
+                        if not (rendering.Peek()) then
+                            let _, (w, h) = resolutions[resChoice.Peek()]
+                            let _, rate = fps[fpsChoice.Peek()]
+                            let _, (crf, preset) = quality[qualityChoice.Peek()]
+                            let options = { config with W = w; H = h; Fps = rate; Crf = crf; Preset = preset; Output = output }
+                            try
+                                Directory.CreateDirectory(Path.GetDirectoryName output) |> ignore
+                                // Use independent decoder windows; exporting must not seek the interactive preview.
+                                let exportDoc = loadDocument d.Path d.Source
+                                rendering.Value <- true
+                                renderStatus.Value <- sprintf "Rendering %d × %d at %d fps…" w h rate
+                                status.Value <- renderStatus.Peek()
+                                Task.Run(fun () ->
+                                    use owned = exportDoc
+                                    let message =
+                                        try renderToMp4 options owned.Clip; "Wrote " + output
+                                        with ex -> "Render failed: " + ex.Message
+                                    Wisp.Host.uiPost.Value (fun () ->
+                                        batch (fun () ->
+                                            renderStatus.Value <- message
+                                            status.Value <- message
+                                            rendering.Value <- false))) |> ignore
+                            with ex -> renderStatus.Value <- "Cannot start render: " + ex.Message
+                    let choices title (names: string[]) (selection: Signal<int>) =
+                        let buttons = names |> Array.mapi (fun i name -> radio (fun () -> name) i (fun () -> selection.Value) busy (fun j -> selection.Value <- j)) |> Array.toList
+                        rowA MStart CCenter 4. (fixedWidth 89. (caption title) :: List.map (fun b -> b.Element) buttons), buttons
+                    let res, resButtons = choices "Resolution" (Array.map fst resolutions) resChoice
+                    let frameRate, fpsButtons = choices "Frame rate" (Array.map fst fps) fpsChoice
+                    let qual, qualityButtons = choices "Quality" (Array.map fst quality) qualityChoice
+                    let close = action "Close" enabled host.Dismiss
+                    let render = action "Render" busy start
+                    let body = columnA MStart CStart 8. [ res; frameRate; qual; caption ("Output: " + output); valueText (fun () -> renderStatus.Value) ]
+                    { Content = dialogCard "Render to MP4" body [render.Element; close.Element]
+                      FocusOrder = resButtons @ fpsButtons @ qualityButtons @ [render; close]
+                      OnAccept = Some start; OnDismiss = ignore })
+            if showExport then export ()
 
-    eprintfn "[editor] %s  backend=%s  %.1fs" docPath backendName (float total)
-    lastTick <- sw.Elapsed.TotalSeconds
-    win.SetTimeout(1000 / cfg.Fps, tick) |> ignore
-    win.Run(onInput, onRender)
-    0
+            let previewPage () =
+                let preview =
+                    canvasFill (fun x y w h ->
+                        let back = FillRect(rect x y w h, gray 15uy)
+                        if w <= 0. || h <= 0. then [] else
+                        let d = document.Peek()
+                        match previewFrame d (frameAt d (head.Peek())) with
+                        | Some (Ok fb) ->
+                            let scale = min (w / float fb.W) (h / float fb.H)
+                            let dw, dh = float fb.W * scale, float fb.H * scale
+                            [ back; DrawImage(fb, rect 0. 0. (float fb.W) (float fb.H), rect (x + (w - dw)/2.) (y + (h - dh)/2.) dw dh, true) ]
+                        | Some (Error message) ->
+                            let glyphs = Text.layout (Font.regular ()) 14. ("Cannot preview: " + message)
+                            [ back; Cmd.Clip(rectPath (rect x y w h), NonZero, [DrawGlyphs(vec2 (x+12.) (y+24.), glyphs, Solid (gray 232uy))]) ]
+                        | None -> [back])
+                preview.OnPointer <- Some(fun kind _ _ -> if kind = Down then Focus.blur ())
+                effect (fun () -> let _ = document.Value, head.Value in Scheduler.requestFrame ()) |> ignore
+                let tracks, fit, zoom, gesture = Timeline.view timelineRoot total head seek
+                timelineGesture <- gesture
+                let play = button (fun () -> if playing.Value then "Pause" else "Play") (fun () -> total.Value = 0.) togglePlay
+                let time =
+                    valueText (fun () ->
+                        let d = document.Value
+                        let show = formatTime d.Config.Fps
+                        show (frameAt d head.Value) + " / " + show (int (ceil (d.Duration * float d.Config.Fps))))
+                let transport =
+                    toolbar [ (action "Start" enabled goStart).Element; (action "< Frame" enabled (step -1)).Element; play.Element
+                              (action "Frame >" enabled (step 1)).Element; toolbarSeparator (); expanded 1 time
+                              (action "−" enabled (fun () -> zoom (1. / 1.5))).Element
+                              (action "+" enabled (fun () -> zoom 1.5)).Element; (action "Fit" enabled fit).Element ]
+                columnA MStart CStretch 0. [ expanded 1 preview; transport; tracks ]
+
+            let sourcePage () =
+                let editor = textWidget 76 20 source enabled
+                let actions = toolbar [ (action "Apply Changes" (fun () -> not (draft ())) (fun () -> apply () |> ignore)).Element
+                                        (action "Revert Draft" (fun () -> not (draft ())) revert).Element
+                                        expanded 1 (valueText (fun () -> if draft () then "Draft not applied" else "Preview matches source")) ]
+                let mutable path = document.Peek().Path
+                effect (fun () ->
+                    let next = document.Value.Path
+                    if next <> path then
+                        path <- next
+                        editor.Select 0 0) |> ignore
+                columnA MStart CStretch 0. [actions; expanded 1 editor.Control.Element]
+            let book =
+                notebook [ { Key = "preview"; Title = (fun () -> "Preview"); Closable = false; Build = previewPage }
+                           { Key = "source"; Title = (fun () -> "Source"); Closable = false; Build = sourcePage } ] None
+            let noteHistory = textWidget 20 9 notes (fun () -> true)
+            effect (fun () ->
+                let text = notes.Value
+                noteHistory.Select text.Length text.Length) |> ignore
+            let noteBox = queryField 18 note enabled sendNote (fun () -> note.Value <- ""; Focus.blur ())
+            let add = action "Add" (fun () -> String.IsNullOrWhiteSpace note.Value) (fun () -> sendNote (note.Peek()))
+            let project =
+                columnA MStart CStretch 9.
+                    [ heading "Project"
+                      textf 16. ink true (fun () -> Path.GetFileName (document.Value.Path))
+                      valueText (fun () -> let c = document.Value.Config in sprintf "%d × %d · %d fps" c.W c.H c.Fps)
+                      textf 12. hint false (fun () ->
+                          let d = document.Value
+                          sprintf "%d footage · %d audio" d.Streams.Count (List.length (collectAudio d.Clip)))
+                      text 12. hint "Edit the composition in Source."
+                      text 12. hint "Apply to update preview and timeline."
+                      heading "Editor Notes"
+                      text 12. hint "Notes are kept in this session only."
+                      expanded 1 noteHistory.Control.Element
+                      rowA MStart CCenter 4. [expanded 1 noteBox.Control.Element; add.Element] ] |> padding 12.
+            let chrome =
+                toolbar [ (action "Open…" enabled (fun () -> openDocument ())).Element
+                          (action "Save" (fun () -> not (unsaved ())) save).Element
+                          toolbarSeparator ()
+                          (action "Export MP4…" (fun () -> not (canExport ())) (fun () -> export ())).Element
+                          expanded 1 (valueText (fun () ->
+                              if draft () then "Source edits not applied" elif unsaved () then "Applied changes not saved" else "CPU preview")) ]
+            let footer = statusBar [ { Text = (fun () -> status.Value); Width = None }
+                                     { Text = (fun () -> "Space: Play   ← / →: Step   Home: Start"); Width = Some 242. } ]
+            let workspace = rowA MStart CStretch 3. [expanded 1 project; expanded 4 book.Control.Element]
+            let screen = columnA MStart CStretch 0. [chrome; expanded 1 workspace; footer]
+            screen.OnPreviewKeyDown <- Some(fun _ sym shift ctrl alt ->
+                if not (shift || ctrl || alt) && book.Active () = Some "preview" && Focus.currentId.Peek() = 0 then
+                    match sym with
+                    | 0x20u -> togglePlay (); true
+                    | 0xff51u -> step -1 (); true
+                    | 0xff53u -> step 1 (); true
+                    | 0xff50u -> goStart (); true
+                    | _ -> false
+                else false)
+            background surface screen)
+
+    try
+        match shot with
+        | Some i when i + 1 < argv.Length ->
+            let t =
+                if i + 2 >= argv.Length then 6. else
+                match Double.TryParse(argv[i + 2], NumberStyles.Float, CultureInfo.InvariantCulture) with
+                | true, t when Double.IsFinite t -> t
+                | _ -> 6.
+            seek t
+            Wisp.Host.shot 1500 940 (fun () -> view (Array.contains "--dialog" argv)) argv[i + 1]
+            eprintfn "[editor] wrote %s" argv[i + 1]
+            0
+        | Some _ -> eprintfn "Usage: Rbt.VideoEdit.Editor [document.sexp] [--shot output.png [seconds] [--dialog]]"; 2
+        | None ->
+            Wisp.Host.run "VideoEdit — Editor" 1500 940 (fun () -> view false)
+            0
+    finally
+        let current = document.Peek()
+        match pending with
+        | Some (d, job) ->
+            job.GetAwaiter().GetResult()
+            if not (obj.ReferenceEquals(d, current)) then (d :> IDisposable).Dispose()
+        | None -> ()
+        (current :> IDisposable).Dispose()

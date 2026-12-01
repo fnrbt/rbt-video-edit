@@ -19,6 +19,11 @@ module Sexp =
     // ── document state ──
     type AssetSpec = { Path: string; From: float; Len: float option }
     type Ctx = { Env: Map<string, Sx>; Assets: Map<string, AssetSpec>; DefaultDur: float<s>; W: int; H: int; Fps: int }
+    type private Media =
+        { ResolvePath: string -> string
+          OpenVideo: string -> float -> float -> int -> int -> int -> Video.StreamSource }
+
+    let private defaultMedia = { ResolvePath = id; OpenVideo = Video.stream }
     // template name -> (paramNames, defaults, body)
     let private templates = Dictionary<string, string list * Map<string, Sx> * Sx>()
 
@@ -89,9 +94,10 @@ module Sexp =
         | _ -> Normal
 
     // ── build ──
-    let rec build (ctx: Ctx) (sx: Sx) : Clip =
+    let rec private buildWith media (ctx: Ctx) (sx: Sx) : Clip =
         match sx with
         | SList (SAtom head :: tail) ->
+            let build = buildWith media
             let pos, kw, kids = splitArgs tail
             let kwv k = Map.tryFind k kw
             let child0 () = build ctx (List.head kids)
@@ -126,24 +132,24 @@ module Sexp =
             | "blank" -> Blank(vdur ctx pos.[0])
             | "solidBg" -> SolidBg(vdur ctx pos.[0], vcolor ctx (if pos.Length > 1 then pos.[1] else kwv "color" |> Option.get))
             | "gradient" -> GradientBg(vdur ctx pos.[0], buildStops ctx pos.[1])
-            | "video" -> buildVideo ctx pos kw
-            | "music" -> buildMusic ctx pos kw
-            | "sfx" -> let p = resolveAsset ctx pos.[0] in audioClip p.Path p.From (kwv "len" |> Option.map (vdur ctx) |> Option.defaultValue 1.0<s>)
+            | "video" -> buildVideoWith media ctx pos kw
+            | "music" -> buildMusicWith media ctx pos kw
+            | "sfx" -> let p = resolveAsset ctx pos.[0] in audioClip (media.ResolvePath p.Path) p.From (kwv "len" |> Option.map (vdur ctx) |> Option.defaultValue 1.0<s>)
             | "component" ->
                 let name = vsym ctx pos.[0]
                 let d = kwv "dur" |> Option.map (vdur ctx) |> Option.defaultValue ctx.DefaultDur
                 Timeline.Component(d, { Name = name; Params = kwParams ctx kw [ "dur" ] })
-            | "inst" -> expand ctx (vsym ctx pos.[0]) kw
+            | "inst" -> expandWith media ctx (vsym ctx pos.[0]) kw
             | "group" ->
                 let name = match pos with p :: _ -> vstr ctx p | [] -> (kwv "name" |> Option.map (vstr ctx) |> Option.defaultValue "group")
                 let enabled = kwv "enabled" |> Option.map (vbool ctx) |> Option.defaultValue true
                 Timeline.Section(name, enabled, child0 ())
-            | "->" -> buildPipe ctx tail   // raw tail: first = clip, rest = effects (not clip-kinds → not in `kids`)
-            | name when templates.ContainsKey name -> expand ctx name kw
+            | "->" -> buildPipeWith media ctx tail   // raw tail: first = clip, rest = effects (not clip-kinds → not in `kids`)
+            | name when templates.ContainsKey name -> expandWith media ctx name kw
             | other -> failwithf "sexp: unknown node '%s'" other
         | other -> failwithf "sexp: expected (node ...), got %A" other
 
-    and buildPipe ctx kids : Clip =
+    and private buildPipeWith media ctx kids : Clip =
         match kids with
         | [] -> Blank 0.0<s>
         | clip :: effs ->
@@ -151,7 +157,7 @@ module Sexp =
                 match deref ctx e with
                 | SList (SAtom name :: eargs) -> let _, ekw, _ = splitArgs eargs in Apply({ Name = name; Params = kwParams ctx ekw [] }, acc)
                 | SAtom name -> Apply({ Name = name; Params = Map.empty }, acc)
-                | _ -> acc) (build ctx clip)
+                | _ -> acc) (buildWith media ctx clip)
 
     and buildTransition ctx sx : (Clip -> Clip -> Clip) =
         match deref ctx sx with
@@ -224,11 +230,11 @@ module Sexp =
         let name = vsym ctx sx
         match Map.tryFind name ctx.Assets with Some s -> s | None -> { Path = name; From = 0.0; Len = None }
 
-    and buildVideo ctx pos (kw: Map<string, Sx>) : Clip =
+    and private buildVideoWith media ctx pos (kw: Map<string, Sx>) : Clip =
         let spec = resolveAsset ctx pos.[0]
         let frm = match Map.tryFind "from" kw with Some v -> vsec ctx v | _ -> spec.From
         let len = match Map.tryFind "len" kw with Some v -> vsec ctx v | _ -> (match spec.Len with Some l -> l | None -> failwithf "sexp: video '%s' needs :len" spec.Path)
-        let src = Video.stream spec.Path frm len ctx.W ctx.H ctx.Fps
+        let src = media.OpenVideo (media.ResolvePath spec.Path) frm len ctx.W ctx.H ctx.Fps
         let withSnd =
             match Map.tryFind "sound" kw with
             | Some v when vbool ctx v -> videoStreamSnd src
@@ -236,17 +242,17 @@ module Sexp =
         // label footage in the timeline by its asset/file name (render-transparent)
         Timeline.Section(IO.Path.GetFileNameWithoutExtension spec.Path, true, withSnd)
 
-    and buildMusic ctx pos (kw: Map<string, Sx>) : Clip =
+    and private buildMusicWith media ctx pos (kw: Map<string, Sx>) : Clip =
         let spec = resolveAsset ctx pos.[0]
         let len = match Map.tryFind "len" kw with Some v -> vdur ctx v | _ -> (if ctx.DefaultDur > 0.0<s> then ctx.DefaultDur else 10.0<s>)
-        let mutable m = audioClip spec.Path spec.From len
+        let mutable m = audioClip (media.ResolvePath spec.Path) spec.From len
         match Map.tryFind "gain" kw with Some v -> m <- gain (vfloat ctx v) m | _ -> ()
         match Map.tryFind "fadeIn" kw with Some v -> m <- afadeIn (vdur ctx v) m | _ -> ()
         match Map.tryFind "fadeOut" kw with Some v -> m <- afadeOut (vdur ctx v) m | _ -> ()
         m
 
     // expand a template by substitution (eager): bind args into the body's $params, then build
-    and expand ctx name (kw: Map<string, Sx>) : Clip =
+    and private expandWith media ctx name (kw: Map<string, Sx>) : Clip =
         match templates.TryGetValue name with
         | true, (_, defaults, body) ->
             let env = Map.fold (fun acc k v -> Map.add k v acc) defaults kw   // defaults overridden by args
@@ -255,8 +261,14 @@ module Sexp =
                 [ "title"; "name"; "label"; "headline"; "text" ]
                 |> List.tryPick (fun k -> Map.tryFind k kw |> Option.map (fun v -> match v with SStr s -> s | SAtom a -> a | _ -> ""))
             let label = match keyParam with Some s when s <> "" -> sprintf "%s · %s" name s | _ -> name
-            Timeline.Section(label, true, build { ctx with Env = env } body)
+            Timeline.Section(label, true, buildWith media { ctx with Env = env } body)
         | _ -> failwithf "sexp: unknown template '%s'" name
+
+    let build ctx sx = buildWith defaultMedia ctx sx
+    let buildPipe ctx kids = buildPipeWith defaultMedia ctx kids
+    let buildVideo ctx pos kw = buildVideoWith defaultMedia ctx pos kw
+    let buildMusic ctx pos kw = buildMusicWith defaultMedia ctx pos kw
+    let expand ctx name kw = expandWith defaultMedia ctx name kw
 
     // ── document ──
     let private parseParams (sx: Sx) : string list * Map<string, Sx> =
@@ -272,7 +284,7 @@ module Sexp =
             names, defs
         | _ -> [], Map.empty
 
-    let loadDoc (text: string) : RenderConfig * Clip =
+    let private load media (text: string) : RenderConfig * Clip =
         Fx.install ()
         Templates.install ()
         templates.Clear()
@@ -307,10 +319,16 @@ module Sexp =
             // pass 2: timeline
             let ctx = { Env = Map.empty; Assets = assets; DefaultDur = 0.0<s>; W = w; H = h; Fps = fps }
             let root =
-                sections |> List.tryPick (fun (h, t) -> if h = "timeline" then Some(build ctx (List.head t)) else None)
+                sections |> List.tryPick (fun (h, t) -> if h = "timeline" then Some(buildWith media ctx (List.head t)) else None)
                 |> Option.defaultWith (fun () -> failwith "sexp: no (timeline ...) section")
             { W = w; H = h; Fps = fps; Background = bg; Output = out; Crf = 19; Preset = "medium" }, root
         | _ -> failwith "sexp: document must be a single (video (W H) ...) form"
+
+    let loadDoc text = load defaultMedia text
+
+    /// Resolve relative asset paths and let the caller own the lifetime of opened footage.
+    let loadDocWithMedia resolvePath openVideo text =
+        load { ResolvePath = resolvePath; OpenVideo = openVideo } text
 
     let renderFile (path: string) : unit =
         Theme.useBoldFont Theme.defaultBoldFontPath

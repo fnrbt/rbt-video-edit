@@ -83,8 +83,17 @@ module Video =
         let mutable stream : IO.Stream = null
         let mutable decodePos = 0                 // next clip-frame index the stream will yield
         let mutable lastFb : Framebuffer = { W = w; H = h; Px = Memory(Array.zeroCreate<uint32> (w * h)) }
+        let stop () =
+            if not (isNull proc) then
+                try proc.Kill()
+                with :? InvalidOperationException -> ()
+                stream.Dispose()
+                proc.WaitForExit()
+                proc.Dispose()
+                proc <- null
+                stream <- null
         let startAt (atFrame: int) =
-            if not (isNull proc) then (try proc.Kill() with _ -> ()); proc.Dispose()
+            stop ()
             let psi = ProcessStartInfo("ffmpeg")
             psi.UseShellExecute <- false; psi.RedirectStandardOutput <- true; psi.RedirectStandardError <- true
             let ss = startSec + float atFrame / float fps
@@ -134,6 +143,13 @@ module Video =
                         | None -> going <- false                        // EOF → freeze on last frame
                     result)
 
+        interface IDisposable with
+            member _.Dispose() =
+                lock gate (fun () ->
+                    stop ()
+                    window.Clear()
+                    order.Clear())
+
     /// Open a streaming footage source for a [startSec, startSec+durSec) slice at w×h / fps.
     let stream (path: string) (startSec: float) (durSec: float) (w: int) (h: int) (fps: int) : StreamSource =
-        StreamSource(path, startSec, durSec, w, h, fps)
+        new StreamSource(path, startSec, durSec, w, h, fps)

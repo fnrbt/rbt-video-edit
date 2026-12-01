@@ -3,10 +3,10 @@ module Rbt.VideoEdit.Preview.Program
 open System
 open System.Diagnostics
 open System.Runtime.InteropServices
-open Renderer
-open Platform
-open Platform.X11Window
-open Platform.WaylandWindow
+open Rbt.Renderer
+open Rbt.Platform
+open Rbt.Platform.X11Window
+open Rbt.Platform.WaylandWindow
 open Rbt.VideoEdit
 open Rbt.VideoEdit.TimelineView
 
@@ -57,7 +57,7 @@ let main argv =
             r 0.0<s> |> ignore; r
         try tryGl (), "GLES"
         with ex -> eprintfn "[preview] GL unavailable (%s) → software" ex.Message
-                   let bk = Raster.create () in (fun (t: float<s>) -> Renderer.Scene.render bk pw ph (Clear bg :: eval frameGeom clip t)), "software"
+                   let bk = Raster.create () in (fun (t: float<s>) -> Rbt.Renderer.Scene.render bk pw ph (Clear bg :: eval frameGeom clip t)), "software"
 
     // ── state ──
     let mutable playing = (docPath.IsNone)   // autoplay default clip; sit on a doc's first frame
@@ -167,7 +167,7 @@ let main argv =
         let ww, wh = 1320, 980
         winW <- float ww; winH <- float wh
         let fb = renderFrame (clampT t)
-        let winFb = Renderer.Scene.render (Raster.create ()) ww wh (buildWindow (float ww) (float wh) fb)
+        let winFb = Rbt.Renderer.Scene.render (Raster.create ()) ww wh (buildWindow (float ww) (float wh) fb)
         let raw = outPng + ".bgra"
         IO.File.WriteAllBytes(raw, MemoryMarshal.AsBytes(winFb.Px.Span).ToArray())
         let psi = ProcessStartInfo("ffmpeg")
