@@ -2,8 +2,10 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>rbt-video-preview</ToolCommandName>
+    <Description>Rbt desktop video preview and timeline player. Requires an X11 or Wayland session and ffmpeg.</Description>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <FSharpCoreImplicitPackageVersion>10.1.403</FSharpCoreImplicitPackageVersion>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Program.fs" />
@@ -11,5 +13,7 @@
   <ItemGroup>
     <ProjectReference Include="../Rbt.VideoEdit/Rbt.VideoEdit.fsproj" />
     <PackageReference Include="Rbt.Platform" Version="0.1.0" />
+    <None Include="../../assets/jellyfish.mp4;../../assets/city.mp4" Link="assets/%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

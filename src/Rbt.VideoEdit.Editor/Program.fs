@@ -36,7 +36,11 @@ let private loadDocument path source =
         | true, uri when not uri.IsFile -> asset
         | _ ->
             let local = Path.GetFullPath(asset, directory)
-            let resolved = if File.Exists local then local else Path.GetFullPath asset
+            let resolved =
+                if File.Exists local then local
+                else
+                    let sibling = Path.GetFullPath(asset, Path.Combine(directory, ".."))
+                    if File.Exists sibling then sibling else Path.GetFullPath asset
             if not (File.Exists resolved) then raise (FileNotFoundException("Media not found: " + asset, resolved))
             resolved
     let openVideo asset start length w h fps =
@@ -84,7 +88,7 @@ let main (argv: string[]) =
     let shot = Array.tryFindIndex ((=) "--shot") argv
     let docPath =
         argv |> Array.tryFind (fun s -> s.EndsWith(".sexp", StringComparison.OrdinalIgnoreCase))
-        |> Option.defaultValue "docs/features.sexp"
+        |> Option.defaultWith (fun () -> Path.Combine(AppContext.BaseDirectory, "docs", "features.sexp"))
     let first = loadDocument docPath (File.ReadAllText docPath)
     let document = refSignal first
     let source, saved = signal first.Source, signal first.Source

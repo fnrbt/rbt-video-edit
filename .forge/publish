@@ -27,6 +27,8 @@ from pathlib import Path
 PREFIX = "Rbt.VideoEdit"
 PROJECTS = [
     "src/Rbt.VideoEdit/Rbt.VideoEdit.fsproj",
+    "src/Rbt.VideoEdit.Editor/Rbt.VideoEdit.Editor.fsproj",
+    "src/Rbt.VideoEdit.Preview/Rbt.VideoEdit.Preview.fsproj",
 ]
 
 

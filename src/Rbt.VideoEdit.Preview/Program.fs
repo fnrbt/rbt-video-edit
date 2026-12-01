@@ -11,12 +11,12 @@ open Rbt.VideoEdit
 open Rbt.VideoEdit.TimelineView
 
 // ── default clip (when no .sexp doc given) ──
-let private defaultClip () : RenderConfig * Clip =
-    Fx.install (); Templates.install ()
-    let jelly = Video.loadCached "assets/jellyfish.mp4" 0.0 4.0 1280 720 30
-    let city = Video.loadCached "assets/city.mp4" 0.0 6.0 1280 720 30
-    let intro = layer (videoFor 3.6<s> jelly |> kenBurns |> tint Color.black 0.42) [ graphic 3.6<s> (Components.titleCard { Headline = "LIVE PREVIEW"; Subtitle = Some "GLES"; Size = 96.0; Fill = Theme.gold; Shadow = Theme.shadowStrong }) ]
-    let body = layer (video city |> kenBurns) [ graphic (Video.duration city) (Components.lowerThird { Name = "VideoEdit"; Title = "preview"; Accent = Theme.gold }) ]
+let private defaultClip openVideo : RenderConfig * Clip =
+    let asset filename = IO.Path.Combine(AppContext.BaseDirectory, "assets", filename)
+    let jelly = openVideo (asset "jellyfish.mp4") 0.0 3.6 1280 720 30
+    let city = openVideo (asset "city.mp4") 0.0 6.0 1280 720 30
+    let intro = layer (videoStream jelly |> kenBurns |> tint Color.black 0.42) [ graphic 3.6<s> (Components.titleCard { Headline = "LIVE PREVIEW"; Subtitle = Some "GLES"; Size = 96.0; Fill = Theme.gold; Shadow = Theme.shadowStrong }) ]
+    let body = layer (videoStream city |> kenBurns) [ graphic city.Duration (Components.lowerThird { Name = "VideoEdit"; Title = "preview"; Accent = Theme.gold }) ]
     { W = 1280; H = 720; Fps = 30; Background = Theme.bg; Output = ""; Crf = 19; Preset = "medium" }, chain (crossfade 0.6<s>) [ intro; body ]
 
 // timeline geometry constants
@@ -40,7 +40,16 @@ let private kindColor (k: TKind) : Color =
 let main argv =
     Fx.install (); Templates.install (); Theme.useBoldFont Theme.defaultBoldFontPath
     let docPath = argv |> Array.tryFind (fun (a: string) -> a.EndsWith ".sexp")
-    let cfg, clip = match docPath with Some p -> Sexp.loadDoc (IO.File.ReadAllText p) | None -> defaultClip ()
+    let streams = ResizeArray<Video.StreamSource>()
+    use lifetime = { new IDisposable with member _.Dispose() = for stream in streams do (stream :> IDisposable).Dispose() }
+    let openVideo path start duration w h fps =
+        let stream = Video.stream path start duration w h fps
+        streams.Add stream
+        stream
+    let cfg, clip =
+        match docPath with
+        | Some p -> Sexp.loadDocWithMedia id openVideo (IO.File.ReadAllText p)
+        | None -> defaultClip openVideo
     let pw, ph = cfg.W, cfg.H
     let frameGeom = { W = float pw; H = float ph }
     let bg = cfg.Background
